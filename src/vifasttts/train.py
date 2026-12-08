@@ -130,6 +130,133 @@ def _resolve_cache_dir(training: dict[str, Any], out: Path) -> str | None:
     return None
 
 
+def _load_sample_vocoder(config: dict[str, Any], training: dict[str, Any]) -> Any | None:
+    """Nạp Vocos pretrained trên CPU để xuất WAV kiểm tra mỗi epoch (None → fallback Griffin-Lim)."""
+    ckpt_path = training.get("sample_vocoder_checkpoint")
+    if not ckpt_path:
+        return None
+    candidate = Path(str(ckpt_path))
+    if not candidate.exists():
+        print(f"Cảnh báo: không thấy sample_vocoder_checkpoint={candidate}, dùng Griffin-Lim thay thế.")
+        return None
+    from vifasttts.models.vocos import VocosGenerator, load_vocos_pretrained
+
+    mel_cfg = config["mel"]
+    vocoder = VocosGenerator(
+        n_mels=int(mel_cfg["n_mels"]),
+        n_fft=int(mel_cfg["n_fft"]),
+        hop_length=int(mel_cfg["hop_length"]),
+        stats_path=mel_cfg.get("normalize_path"),
+    )
+    load_vocos_pretrained(vocoder, str(candidate))
+    vocoder.eval()
+    return vocoder
+
+
+def _mel_to_wav_numpy(mel_np: np.ndarray, config: dict[str, Any], vocoder: Any | None) -> np.ndarray:
+    """Chuyển mel `[T, n_mels]` sang waveform float32 1D (ưu tiên Vocos, fallback Griffin-Lim)."""
+    if vocoder is not None:
+        import torch
+
+        with torch.no_grad():
+            wav = vocoder(torch.from_numpy(mel_np).unsqueeze(0).float())[0].cpu().numpy()
+        wav = np.asarray(wav, dtype=np.float32)
+    else:
+        import librosa
+
+        mel_cfg = config["mel"]
+        mel_raw = mel_np
+        stats_path = mel_cfg.get("normalize_path")
+        if stats_path and Path(str(stats_path)).exists():
+            stats = json.loads(Path(str(stats_path)).read_text(encoding="utf-8"))
+            mean = np.asarray(stats["mean"], dtype=np.float32)
+            std = np.asarray(stats["std"], dtype=np.float32)
+            mel_raw = mel_raw * std + mean
+        mag = np.exp(np.clip(mel_raw.T, -16.0, 10.0))
+        norm = None if str(mel_cfg.get("norm", "slaney")).lower() == "none" else "slaney"
+        n_fft = int(mel_cfg["n_fft"])
+        hop_length = int(mel_cfg["hop_length"])
+        win_length = int(mel_cfg["win_length"])
+        mel_basis = librosa.filters.mel(
+            sr=int(config.get("sample_rate", 24000)),
+            n_fft=n_fft,
+            n_mels=int(mel_cfg["n_mels"]),
+            fmin=float(mel_cfg.get("f_min", 0)),
+            fmax=float(mel_cfg.get("f_max", 12000)),
+            norm=norm,
+        )
+        # Dùng pseudo-inverse nhanh thay nnls để fallback không làm chậm vòng train
+        stft_mag = np.maximum(np.linalg.pinv(mel_basis) @ mag, 0.0).astype(np.float32)
+        wav = librosa.griffinlim(
+            stft_mag,
+            n_iter=16,
+            hop_length=hop_length,
+            win_length=win_length,
+        ).astype(np.float32)
+    peak = float(np.max(np.abs(wav))) if wav.size else 0.0
+    if peak > 0.99:
+        wav = wav * (0.98 / peak)
+    return wav
+
+
+def _save_epoch_sample(
+    model: Any,
+    config: dict[str, Any],
+    device: Any,
+    out: Path,
+    epoch: int,
+    step: int,
+    *,
+    sample_text: str,
+    is_ipa: bool,
+    vocoder: Any | None,
+) -> Path | None:
+    """Tổng hợp và lưu 1 file WAV mẫu cuối mỗi epoch vào `<out>/samples/`."""
+    import soundfile as sf
+    import torch
+
+    if is_ipa:
+        from vifasttts.frontend.sea_g2p_frontend import encode_text_ipa
+
+        _, _, ids = encode_text_ipa(sample_text)
+        if not ids:
+            return None
+        features = torch.tensor([ids], dtype=torch.long, device=device)
+    else:
+        from vifasttts.frontend.pipeline import parse_text
+        from vifasttts.frontend.vocab import ComponentVocabs
+
+        items = parse_text(sample_text, resolve_oov=True)
+        if not items:
+            return None
+        vocabs = ComponentVocabs.default()
+        features = torch.tensor([[vocabs.encode(item) for item in items]], dtype=torch.long, device=device)
+
+    was_training = model.training
+    model.eval()
+    try:
+        with torch.no_grad():
+            if is_ipa:
+                outputs = model(features, speed=torch.tensor([1.0], dtype=torch.float32, device=device))
+            else:
+                outputs = model(features)
+            mel_np = outputs["mel"][0].detach().float().cpu().numpy()
+    finally:
+        if was_training:
+            model.train()
+
+    # Giới hạn tối đa 2000 frame (~21 s @ 24 kHz) để duration chưa hội tụ ở epoch đầu không gây chậm
+    if mel_np.shape[0] > 2000:
+        mel_np = mel_np[:2000]
+    wav = _mel_to_wav_numpy(mel_np, config, vocoder)
+    sample_dir = out / "samples"
+    sample_dir.mkdir(parents=True, exist_ok=True)
+    wav_path = sample_dir / f"epoch_{epoch:04d}_step_{step:06d}.wav"
+    sf.write(str(wav_path), wav, int(config.get("sample_rate", 24000)), subtype="PCM_16")
+    print(f"epoch {epoch} (step {step}): đã lưu mẫu âm thanh -> {wav_path}")
+    return wav_path
+
+
 def _learning_rate(step: int, warmup: int, steps: int, base_lr: float,
                    schedule: str = "constant", min_ratio: float = 0.05,
                    decay_steps: int | None = None) -> float:
@@ -316,15 +443,20 @@ def train_reference(
     weights = config.get("loss_weights", {})
 
     early_stop_patience = int(training.get("early_stop_patience", 0))
+    sample_every_epoch = bool(training.get("sample_every_epoch", False))
+    sample_text = str(training.get("sample_text", "")).strip()
+    sample_vocoder = _load_sample_vocoder(config, training) if (sample_every_epoch and sample_text) else None
 
     history_path = out / "history.csv"
     # Resume: ghi tiếp vào history cũ (không xoá lịch sử val của các khối trước).
     append_history = bool(resume) and history_path.exists() and history_path.stat().st_size > 0
     best_val = float("inf")
     no_improve = 0
+    epoch = 0
     if resume:
         if resume_state is not None:
             best_val = float(resume_state.get("best_val", float("inf")))
+            epoch = int(resume_state.get("epoch", 0))
         hist_best, no_improve = _resume_history_state(history_path)
         best_val = min(best_val, hist_best)
     step = start_step
@@ -335,6 +467,7 @@ def train_reference(
         if not append_history:
             writer.writerow(["step", "train_total", "train_mel", "val_total"])
         while step < steps:
+            epoch += 1
             for batch in train_loader:
                 step += 1
                 lr = _learning_rate(step, warmup, steps, base_lr, lr_schedule, lr_min_ratio,
@@ -374,7 +507,7 @@ def train_reference(
                     writer.writerow([step, float(loss), float(parts["mel"]), val_loss])
                     history.flush()
                     state = {"model": model.state_dict(), "optimizer": optimizer.state_dict(),
-                             "config": config, "step": step, "best_val": best_val, "arch": arch_name,
+                             "config": config, "step": step, "epoch": epoch, "best_val": best_val, "arch": arch_name,
                              "mel_hash": _mel_hash(config), "vocab_version": vocab_version,
                              "vocab_hash": vocab_hash_value}
                     torch.save(state, out / "last.pt")
@@ -395,16 +528,21 @@ def train_reference(
                         break
                 elif step % save_every == 0:
                     torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict(),
-                                "config": config, "step": step, "best_val": best_val, "arch": arch_name,
+                                "config": config, "step": step, "epoch": epoch, "best_val": best_val, "arch": arch_name,
                                 "mel_hash": _mel_hash(config), "vocab_version": vocab_version,
                                 "vocab_hash": vocab_hash_value},
                                out / "last.pt")
                 if early_stopped or step >= steps:
                     break
+            if sample_every_epoch and sample_text:
+                _save_epoch_sample(
+                    model, config, device, out, epoch, step,
+                    sample_text=sample_text, is_ipa=is_ipa, vocoder=sample_vocoder,
+                )
             if early_stopped:
                 break
     torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict(),
-                "config": config, "step": step, "best_val": best_val, "arch": arch_name,
+                "config": config, "step": step, "epoch": epoch, "best_val": best_val, "arch": arch_name,
                 "mel_hash": _mel_hash(config), "vocab_version": vocab_version,
                 "vocab_hash": vocab_hash_value}, out / "last.pt")
     print(f"Đã huấn luyện {step} bước, checkpoint tại {out}/last.pt")

@@ -67,6 +67,10 @@ training:
   mixed_precision: true
   device: auto
   cache_features: true
+  # Cuối mỗi epoch lưu 1 file WAV vào <run_dir>/samples/epoch_XXXX_step_YYYYYY.wav để nghe kiểm tra dần.
+  sample_every_epoch: true
+  sample_text: "Xin chào, hôm nay chúng ta test giọng song ngữ với English và Vietnamese."
+  sample_vocoder_checkpoint: artifacts/pretrained/vocos-mel-24khz/pytorch_model.bin
 
 phonation:
   enabled: false

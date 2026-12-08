@@ -214,13 +214,24 @@ def test_train_export_and_onnx_parity_ipa(tmp_path: Path) -> None:
     split_ipa_manifest(all_jsonl, train_jsonl, val_jsonl, val_ratio=0.25, seed=7)
 
     cfg = _tiny_ipa_config()
+    cfg["training"]["sample_every_epoch"] = True
+    cfg["training"]["sample_text"] = "Xin chào, hello world!"
     run_dir = tmp_path / "run"
-    train_reference(cfg, str(train_jsonl), str(val_jsonl), str(run_dir), max_steps=2)
+    # 3 mẫu train với batch_size=2 => 2 bước / epoch; chạy 3 bước = 2 epoch (lưu 2 file WAV mẫu)
+    train_reference(cfg, str(train_jsonl), str(val_jsonl), str(run_dir), max_steps=3)
+
+    sample_wavs = sorted((run_dir / "samples").glob("epoch_*.wav"))
+    assert len(sample_wavs) == 2
+    assert sample_wavs[0].name.startswith("epoch_0001_")
+    assert sample_wavs[1].name.startswith("epoch_0002_")
+    audio, audio_sr = sf.read(sample_wavs[0])
+    assert audio_sr == 24000 and len(audio) > 0
 
     ckpt_path = run_dir / "last.pt"
     assert ckpt_path.exists()
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     assert ckpt["arch"] == ARCH_IPA
+    assert ckpt["epoch"] == 2
     assert ckpt["vocab_hash"] == IPA_VOCAB_HASH
 
     onnx_path = tmp_path / "acoustic_ipa.onnx"
