@@ -76,6 +76,37 @@ def manifest(
     typer.echo(f"Đã ghi {output}")
 
 
+@app.command("build-ipa-manifest")
+def build_ipa_manifest_cmd(
+    metadata: str = typer.Option(..., help="File CSV 'file.wav|speaker|<text>' hoặc 'id|<text>'"),
+    wav_dir: str = typer.Option(..., help="Thư mục chứa WAV"),
+    output: str = typer.Option(..., help="File JSONL đầu ra (manifest tổng)"),
+    train_out: str | None = typer.Option(None, help="Nếu đặt, tự chia manifest train ra file này"),
+    val_out: str | None = typer.Option(None, help="Nếu đặt cùng --train-out, ghi manifest val ra file này"),
+    val_ratio: float = typer.Option(0.05, help="Tỷ lệ tập val khi chia tự động"),
+    mfa_dict: str | None = typer.Option(None, help="Tuỳ chọn: xuất từ điển phát âm MFA từ sea-g2p"),
+    skip_missing: bool = typer.Option(False, "--skip-missing", help="Bỏ qua dòng thiếu file WAV"),
+) -> None:
+    """Dựng manifest IPA song ngữ Anh–Việt dùng `sea-g2p` (tuỳ chọn chia train/val và xuất từ điển MFA)."""
+    from vifasttts.data.manifest_ipa import (
+        build_ipa_manifest,
+        export_mfa_dictionary,
+        split_ipa_manifest,
+    )
+
+    stats = build_ipa_manifest(metadata, wav_dir, output, skip_missing_audio=skip_missing)
+    typer.echo(
+        f"Đã ghi {output}: {stats['written']} mẫu, {stats['total_tokens']} token IPA "
+        f"(UNK={stats['unk_tokens']}, bỏ trống={stats['skipped_empty']}, thiếu WAV={stats['skipped_missing']})"
+    )
+    if train_out and val_out:
+        split_stats = split_ipa_manifest(output, train_out, val_out, val_ratio=val_ratio)
+        typer.echo(f"Đã chia train={split_stats['train']} ({train_out}), val={split_stats['val']} ({val_out})")
+    if mfa_dict:
+        dict_stats = export_mfa_dictionary(output, mfa_dict)
+        typer.echo(f"Đã xuất từ điển MFA: {dict_stats['written_entries']} từ -> {mfa_dict}")
+
+
 @app.command("validate-manifest")
 def validate_manifest_cmd(
     manifest: str = typer.Option(..., help="File JSONL cần kiểm tra"),
@@ -173,10 +204,14 @@ def train(
     output: str = typer.Option(..., help="Thư mục run"),
     max_steps: int | None = typer.Option(None, help="Ghi đè số bước tối đa (chạy thử nhanh)"),
     resume: str | None = typer.Option(None, help="Checkpoint .pt để tiếp tục (resume)"),
+    warm_start_vi: str | None = typer.Option(
+        None, "--warm-start-vi",
+        help="Checkpoint tiếng Việt (v1/v2) để warm-start encoder/decoder/mel cho arch=ipa_phoneme",
+    ),
 ) -> None:
     """Huấn luyện acoustic model (device lấy từ `training.device`, auto = cuda→mps→cpu)."""
     train_reference(load_config(config), train_manifest, val_manifest, output,
-                    max_steps=max_steps, resume=resume)
+                    max_steps=max_steps, resume=resume, warm_start_vi=warm_start_vi)
 
 
 @app.command("train-v2")

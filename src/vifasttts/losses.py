@@ -62,11 +62,12 @@ def acoustic_losses(outputs: dict[str, torch.Tensor], batch: dict[str, torch.Ten
             outputs["vuv_logits"], batch["vuv"].float(), reduction="none"
         ), syllable_mask),
         "energy": _masked_mean((outputs["energy"] - batch["energy"]).abs(), syllable_mask),
-        "tone": _masked_mean(
+    }
+    if "tone_logits" in outputs and "tone_ids" in batch:
+        losses["tone"] = _masked_mean(
             F.cross_entropy(outputs["tone_logits"].transpose(1, 2), batch["tone_ids"], reduction="none"),
             syllable_mask,
-        ),
-    }
+        )
     if "phonation" in outputs and "phonation" in batch:
         losses["phonation"] = _masked_mean((outputs["phonation"] - batch["phonation"]).abs(), syllable_mask)
     if "mel_pre" in outputs:

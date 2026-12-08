@@ -246,6 +246,70 @@ def _export_v2_fp32(config: dict, checkpoint: str, output: str, opset_version: i
     _write_metadata(output, props)
 
 
+def _export_ipa_fp32(config: dict, checkpoint: str, output: str, opset_version: int) -> None:
+    """Xuất acoustic song ngữ (`arch="ipa_phoneme"`) fp32: input `features [B,L,3]` + `speed [1]`."""
+    import torch
+
+    from vifasttts.frontend.sea_g2p_frontend import (
+        IPA_VOCAB_HASH,
+        IPA_VOCAB_VERSION,
+        IpaVocabs,
+        verify_ipa_vocab_hash,
+    )
+    from vifasttts.models.factory import ARCH_IPA, build_model
+
+    model = build_model(config, IpaVocabs.default().sizes(), arch=ARCH_IPA)
+    ckpt = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    verify_ipa_vocab_hash(ckpt if isinstance(ckpt, dict) else {}, str(checkpoint))
+    model.load_state_dict(ckpt.get("model", ckpt))
+    model.eval()
+
+    output_names = ["mel", "log_duration", "durations", "f0", "vuv_logits", "energy", "lengths"]
+    if getattr(model, "use_phonation", False):
+        output_names.insert(6, "phonation")
+
+    class _IpaExportWrapper(torch.nn.Module):
+        """Bọc model IPA (submodule) để xuất đúng thứ tự output kèm `speed`."""
+
+        def __init__(self, module) -> None:
+            super().__init__()
+            self.model = module
+
+        def forward(self, features: torch.Tensor, speed: torch.Tensor) -> tuple[torch.Tensor, ...]:
+            outputs = self.model(features, speed=speed)
+            return tuple(outputs[name] for name in output_names)
+
+    wrapper = _IpaExportWrapper(model).eval()
+    dummy_features = torch.zeros((1, 12, 3), dtype=torch.long)
+    dummy_speed = torch.tensor([1.0], dtype=torch.float32)
+    Path(output).parent.mkdir(parents=True, exist_ok=True)
+    with torch.no_grad():
+        if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+            torch.onnx.export(
+                wrapper, (dummy_features, dummy_speed), output,
+                input_names=["features", "speed"], output_names=output_names,
+                dynamic_axes={"features": {0: "batch", 1: "tokens"}},
+                opset_version=opset_version, dynamo=False,
+            )
+        else:
+            torch.onnx.export(
+                wrapper, (dummy_features, dummy_speed), output,
+                input_names=["features", "speed"], output_names=output_names,
+                dynamic_axes={"features": {0: "batch", 1: "tokens"}},
+                opset_version=opset_version,
+            )
+    _write_metadata(output, {
+        "vifasttts.model": "acoustic",
+        "arch": ARCH_IPA,
+        "sample_rate": int(config.get("sample_rate", 24000)),
+        "n_mels": int(config["mel"]["n_mels"]),
+        "use_phonation": bool(getattr(model, "use_phonation", False)),
+        "vocab_version": IPA_VOCAB_VERSION,
+        "vocab_hash": IPA_VOCAB_HASH,
+        **_mel_provenance(config, checkpoint),
+    })
+
+
 def _build_vocoder(config: dict, checkpoint: str):
     """Dựng generator theo `vocoder_training` (lite/vocos/vocos_pretrained) và nạp trọng số.
 
@@ -302,23 +366,25 @@ def export_onnx(
     validate_config(config, "acoustic")
     import torch
 
-    from vifasttts.models.factory import ARCH_V2, arch_of_checkpoint
+    from vifasttts.models.factory import ARCH_IPA, ARCH_V2, arch_of_checkpoint
 
-    ckpt_peek = torch.load(checkpoint, map_location="cpu")
-    if arch_of_checkpoint(ckpt_peek if isinstance(ckpt_peek, dict) else {}) == ARCH_V2:
+    ckpt_peek = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    ckpt_arch = arch_of_checkpoint(ckpt_peek if isinstance(ckpt_peek, dict) else {})
+    if ckpt_arch == ARCH_V2:
         if precision != "fp32":
             raise NotImplementedError(
                 f"precision={precision!r} cho arch v2_slot5 chưa hỗ trợ (mới chỉ có fp32)"
             )
         _export_v2_fp32(config, checkpoint, output, opset_version)
         return
+    export_fn = _export_ipa_fp32 if ckpt_arch == ARCH_IPA else _export_fp32
     target = Path(output)
     if precision == "fp32":
-        _export_fp32(config, checkpoint, output, opset_version)
+        export_fn(config, checkpoint, output, opset_version)
         return
 
     intermediate = target.with_name(target.stem + ".fp32.onnx")
-    _export_fp32(config, checkpoint, str(intermediate), opset_version)
+    export_fn(config, checkpoint, str(intermediate), opset_version)
     try:
         if precision == "fp16":
             convert_fp16(intermediate, target)

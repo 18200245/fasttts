@@ -39,7 +39,15 @@ def _mel_hash(config: dict) -> str:
     return mel_config_hash(canonical_mel_config(config))
 
 
-def _build_loaders(config: dict[str, Any], train_manifest: str, val_manifest: str, training: dict[str, Any], cache_dir: str | None = None):
+def _build_loaders(
+    config: dict[str, Any],
+    train_manifest: str,
+    val_manifest: str,
+    training: dict[str, Any],
+    cache_dir: str | None = None,
+    *,
+    is_ipa: bool = False,
+):
     """Dựng DataLoader train/val; tính trước cache (nếu bật) để tránh tranh chấp worker."""
     from torch.utils.data import DataLoader
 
@@ -50,8 +58,16 @@ def _build_loaders(config: dict[str, Any], train_manifest: str, val_manifest: st
         # Tính trước ở tiến trình chính để tránh tranh chấp ghi cache giữa workers.
         precompute_features(train_manifest, config, cache_dir)
         precompute_features(val_manifest, config, cache_dir)
-    train_dataset = TtsDataset(train_manifest, config, cache_dir=cache_dir)
-    val_dataset = TtsDataset(val_manifest, config, cache_dir=cache_dir)
+    if is_ipa:
+        from vifasttts.data.dataset_ipa import IpaDataset, collate_ipa_batch
+
+        train_dataset = IpaDataset(train_manifest, config, cache_dir=cache_dir)
+        val_dataset = IpaDataset(val_manifest, config, cache_dir=cache_dir, min_tokens=1)
+        collate_fn = collate_ipa_batch
+    else:
+        train_dataset = TtsDataset(train_manifest, config, cache_dir=cache_dir)
+        val_dataset = TtsDataset(val_manifest, config, cache_dir=cache_dir)
+        collate_fn = collate_batch
     if len(train_dataset) == 0:
         raise ValueError("train manifest rỗng")
     if len(val_dataset) == 0:
@@ -59,17 +75,18 @@ def _build_loaders(config: dict[str, Any], train_manifest: str, val_manifest: st
     batch_size = int(training.get("batch_size", 16))
     num_workers = int(training.get("num_workers", 0))
     train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True,
-                              collate_fn=collate_batch, num_workers=num_workers)
+                              collate_fn=collate_fn, num_workers=num_workers)
     val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False,
-                            collate_fn=collate_batch, num_workers=num_workers)
+                            collate_fn=collate_fn, num_workers=num_workers)
     return train_loader, val_loader
 
 
 def _to_device(batch: dict[str, Any], device):
-    """Chuyển tensor trong batch lên thiết bị; thêm `tone_ids` cho loss phân loại thanh."""
+    """Chuyển tensor trong batch lên thiết bị; thêm `tone_ids` khi có 7 kênh âm tiết."""
     import torch
     moved = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in batch.items()}
-    moved["tone_ids"] = moved["features"][..., 4]
+    if moved["features"].size(-1) > 4:
+        moved["tone_ids"] = moved["features"][..., 4]
     return moved
 
 
@@ -203,8 +220,9 @@ def train_reference(
     *,
     max_steps: int | None = None,
     resume: str | None = None,
+    warm_start_vi: str | None = None,
 ) -> None:
-    """Vòng huấn luyện acoustic model tham chiếu.
+    """Vòng huấn luyện acoustic model tham chiếu (`v1_syl` hoặc `ipa_phoneme`).
 
     Yêu cầu manifest có audio_path trỏ tới WAV 24 kHz (trường "durations"
     tùy chọn từ forced alignment). Mel/energy/F0 được trích tại chỗ; nếu
@@ -223,6 +241,8 @@ def train_reference(
 
     from vifasttts.frontend.vocab import ComponentVocabs
     from vifasttts.losses import acoustic_losses
+    from vifasttts.models.factory import ARCH_IPA, ARCH_V1, warm_start_ipa_from_vi
+    from vifasttts.models.ipa_phoneme import ViFastTtsIpaModel
     from vifasttts.models.vifasttts import ViFastTtsModel
 
     training: dict[str, Any] = dict(config.get("training", {}))
@@ -234,16 +254,32 @@ def train_reference(
             raise FileNotFoundError(path)
     (out / "resolved_config.json").write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    vocabs = ComponentVocabs.default()
-    sizes = [len(vocabs.onset), len(vocabs.medial), len(vocabs.nucleus), len(vocabs.coda), len(vocabs.tone), len(vocabs.boundary), len(vocabs.punctuation)]
-    model = ViFastTtsModel(config, sizes)
+    is_ipa = str(config.get("model", {}).get("arch", ARCH_V1)).strip() == ARCH_IPA
+    if is_ipa:
+        from vifasttts.frontend.sea_g2p_frontend import IPA_VOCAB_HASH, IPA_VOCAB_VERSION, IpaVocabs
+
+        model = ViFastTtsIpaModel(config, IpaVocabs.default().sizes())
+        arch_name = ARCH_IPA
+        vocab_version = IPA_VOCAB_VERSION
+        vocab_hash_value = IPA_VOCAB_HASH
+    else:
+        vocabs = ComponentVocabs.default()
+        sizes = [len(vocabs.onset), len(vocabs.medial), len(vocabs.nucleus), len(vocabs.coda), len(vocabs.tone), len(vocabs.boundary), len(vocabs.punctuation)]
+        model = ViFastTtsModel(config, sizes)
+        arch_name = ARCH_V1
+        vocab_version = VOCAB_VERSION
+        vocab_hash_value = VOCAB_HASH
+
     from vifasttts.device import resolve_device
 
     device = torch.device(resolve_device(training.get("device", "auto")))
     model.to(device)
     model.train()
 
-    train_loader, val_loader = _build_loaders(config, train_manifest, val_manifest, training, cache_dir=_resolve_cache_dir(training, out))
+    train_loader, val_loader = _build_loaders(
+        config, train_manifest, val_manifest, training,
+        cache_dir=_resolve_cache_dir(training, out), is_ipa=is_ipa,
+    )
     optimizer = AdamW(model.parameters(), lr=float(training.get("learning_rate", 2e-4)),
                       weight_decay=float(training.get("weight_decay", 1e-4)))
     start_step = 0
@@ -256,6 +292,13 @@ def train_reference(
             optimizer.load_state_dict(resume_state["optimizer"])
         start_step = int(resume_state.get("step", 0))
         print(f"Tiếp tục từ {resume} (bước {start_step})")
+    elif warm_start_vi and is_ipa:
+        ckpt_vi = torch.load(warm_start_vi, map_location=device, weights_only=False)
+        report = warm_start_ipa_from_vi(model, ckpt_vi)
+        print(
+            f"Warm-start IPA từ {warm_start_vi}: nạp {len(report['loaded'])} tensor, "
+            f"bỏ qua {len(report['skipped'])}"
+        )
     steps = max_steps if max_steps is not None else int(training.get("max_steps", 100_000))
     warmup = max(1, int(training.get("warmup_steps", 1000)))
     grad_clip = float(training.get("grad_clip", 1.0))
@@ -331,8 +374,9 @@ def train_reference(
                     writer.writerow([step, float(loss), float(parts["mel"]), val_loss])
                     history.flush()
                     state = {"model": model.state_dict(), "optimizer": optimizer.state_dict(),
-                             "config": config, "step": step, "best_val": best_val,
-                             "mel_hash": _mel_hash(config), "vocab_version": VOCAB_VERSION, "vocab_hash": VOCAB_HASH}
+                             "config": config, "step": step, "best_val": best_val, "arch": arch_name,
+                             "mel_hash": _mel_hash(config), "vocab_version": vocab_version,
+                             "vocab_hash": vocab_hash_value}
                     torch.save(state, out / "last.pt")
                     if val_loss < best_val:
                         best_val = val_loss
@@ -351,16 +395,18 @@ def train_reference(
                         break
                 elif step % save_every == 0:
                     torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict(),
-                                "config": config, "step": step, "best_val": best_val,
-                                "mel_hash": _mel_hash(config), "vocab_version": VOCAB_VERSION, "vocab_hash": VOCAB_HASH},
+                                "config": config, "step": step, "best_val": best_val, "arch": arch_name,
+                                "mel_hash": _mel_hash(config), "vocab_version": vocab_version,
+                                "vocab_hash": vocab_hash_value},
                                out / "last.pt")
                 if early_stopped or step >= steps:
                     break
             if early_stopped:
                 break
     torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict(),
-                "config": config, "step": step, "best_val": best_val,
-                "mel_hash": _mel_hash(config), "vocab_version": VOCAB_VERSION, "vocab_hash": VOCAB_HASH}, out / "last.pt")
+                "config": config, "step": step, "best_val": best_val, "arch": arch_name,
+                "mel_hash": _mel_hash(config), "vocab_version": vocab_version,
+                "vocab_hash": vocab_hash_value}, out / "last.pt")
     print(f"Đã huấn luyện {step} bước, checkpoint tại {out}/last.pt")
 
 

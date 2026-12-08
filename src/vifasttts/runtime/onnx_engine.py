@@ -129,13 +129,25 @@ class OnnxAcousticModel:
         self.gate_input_name = self.input_names[2] if len(self.input_names) > 2 else None
         self.output_names = [output.name for output in self.session.get_outputs()]
         self.metadata = dict(self.session.get_modelmeta().custom_metadata_map or {})
+        self.is_ipa = self.metadata.get("arch") == "ipa_phoneme"
         expected_vocab_hash = str(self.metadata.get("vocab_hash", "")).strip()
-        if expected_vocab_hash and expected_vocab_hash != VOCAB_HASH:
-            raise ValueError(
-                f"{path}: vocab_hash không khớp (ONNX {expected_vocab_hash} vs frontend {VOCAB_HASH}). "
-                "Hãy export lại ONNX từ frontend hiện tại."
-            )
-        self.is_v2 = self.metadata.get("arch") == "v2_slot5" or self.speed_input_name is not None
+        if expected_vocab_hash:
+            if self.is_ipa:
+                from vifasttts.frontend.sea_g2p_frontend import IPA_VOCAB_HASH
+
+                if expected_vocab_hash != IPA_VOCAB_HASH:
+                    raise ValueError(
+                        f"{path}: ipa vocab_hash không khớp (ONNX {expected_vocab_hash} vs frontend {IPA_VOCAB_HASH}). "
+                        "Hãy export lại ONNX từ frontend hiện tại."
+                    )
+            elif expected_vocab_hash != VOCAB_HASH:
+                raise ValueError(
+                    f"{path}: vocab_hash không khớp (ONNX {expected_vocab_hash} vs frontend {VOCAB_HASH}). "
+                    "Hãy export lại ONNX từ frontend hiện tại."
+                )
+        self.is_v2 = self.metadata.get("arch") == "v2_slot5" or (
+            not self.is_ipa and self.speed_input_name is not None
+        )
 
     def features_from_text(
         self,
@@ -145,14 +157,14 @@ class OnnxAcousticModel:
         options: NormalizerOptions | None = None,
         resolve_oov: bool = True,
     ) -> np.ndarray:
-        """Parse text → mảng int64 [1, N, 7] cho session ONNX.
+        """Parse text → mảng int64 `[1, N, 7]` (tiếng Việt) hoặc `[1, L, 3]` (song ngữ IPA)."""
+        if self.is_ipa:
+            from vifasttts.frontend.sea_g2p_frontend import encode_text_ipa
 
-        `resolve_oov=True` (mặc định, v18.41) khớp đường PyTorch production
-        (`Synthesizer._render` dùng `parse_text(..., resolve_oov=True)`):
-        acronym/English/tên chữ cái được respell trước khi fallback. Trước v18.41
-        ONNX gọi `parse_text` không resolve ⇒ token như `XYZ`/`John` thành
-        FALLBACK_REQUIRED trong khi PyTorch đọc được.
-        """
+            _, _, ids = encode_text_ipa(text)
+            if not ids:
+                raise ValueError("Không có âm vị IPA nào để tổng hợp")
+            return np.array([ids], dtype=np.int64)
         items = parse_text(text, dialect=dialect, options=options, resolve_oov=resolve_oov)
         if not items:
             raise ValueError("Không có âm tiết nào để tổng hợp")
@@ -161,8 +173,8 @@ class OnnxAcousticModel:
 
     def run(self, features: np.ndarray, *, speed: float = 1.0,
             gate_threshold: float = 0.5) -> dict[str, np.ndarray]:
-        """Chạy session; v2 truyền thêm `speed` (+ `gate_threshold` nếu graph có input thứ ba)."""
-        if self.is_v2 and self.speed_input_name is not None:
+        """Chạy session; v2/ipa truyền thêm `speed` (+ `gate_threshold` nếu graph có input thứ ba)."""
+        if (self.is_v2 or self.is_ipa) and self.speed_input_name is not None:
             feeds = {
                 self.input_name: features.astype(np.int64),
                 self.speed_input_name: np.array([speed], dtype=np.float32),

@@ -10,16 +10,19 @@ from __future__ import annotations
 
 from torch import nn
 
+from vifasttts.models.ipa_phoneme import ARCH_IPA, ViFastTtsIpaModel
 from vifasttts.models.v2_slot5 import ViFastTtsModelV2
 from vifasttts.models.vifasttts import ViFastTtsModel
 
 ARCH_V1 = "v1_syl"
 ARCH_V2 = "v2_slot5"
-ARCHES = (ARCH_V1, ARCH_V2)
+ARCHES = (ARCH_V1, ARCH_V2, ARCH_IPA)
 
 # Key được warm-start từ B0/v1 sang v2 (§11) — khớp theo tiền tố.
 WARM_START_PREFIXES = ("embedding.", "encoder.", "decoder.", "mel.", "postnet.",
                        "tone_classifier.", "duration.")
+# Key được warm-start từ checkpoint tiếng Việt (v1/v2) sang ipa_phoneme (bỏ embedding/slot head).
+IPA_WARM_START_PREFIXES = ("encoder.", "decoder.", "mel.", "postnet.")
 
 
 def arch_of_checkpoint(checkpoint: dict) -> str:
@@ -34,6 +37,8 @@ def build_model(config: dict, vocab_sizes: list[int], arch: str | None = None) -
         return ViFastTtsModel(config, vocab_sizes)
     if chosen == ARCH_V2:
         return ViFastTtsModelV2(config, vocab_sizes)
+    if chosen == ARCH_IPA:
+        return ViFastTtsIpaModel(config, vocab_sizes)
     raise ValueError(f"arch không hợp lệ: {chosen!r} (dùng {', '.join(ARCHES)})")
 
 
@@ -102,4 +107,27 @@ def warm_start_v2_from_v1(model_v2: nn.Module, checkpoint_v1: dict) -> dict[str,
         subset[key] = value
         loaded.append(key)
     model_v2.load_state_dict(subset, strict=False)
+    return {"loaded": sorted(loaded), "skipped": sorted(skipped)}
+
+
+def warm_start_ipa_from_vi(model_ipa: nn.Module, checkpoint_vi: dict) -> dict[str, list[str]]:
+    """Copy phần thân tương thích (`encoder`, `decoder`, `mel`, `postnet`) từ checkpoint Việt sang IPA.
+
+    Chỉ copy các key khớp shape tường minh; bỏ qua `embedding` và các head phụ thuộc slot/tone.
+    Rất hữu ích khi train giọng song ngữ Anh–Việt trên dữ liệu nhỏ (~4 giờ).
+    """
+    source = checkpoint_vi.get("model", checkpoint_vi)
+    target = model_ipa.state_dict()
+    subset: dict = {}
+    loaded: list[str] = []
+    skipped: list[str] = []
+    for key, value in source.items():
+        if not key.startswith(IPA_WARM_START_PREFIXES):
+            continue
+        if key not in target or tuple(target[key].shape) != tuple(value.shape):
+            skipped.append(key)
+            continue
+        subset[key] = value
+        loaded.append(key)
+    model_ipa.load_state_dict(subset, strict=False)
     return {"loaded": sorted(loaded), "skipped": sorted(skipped)}

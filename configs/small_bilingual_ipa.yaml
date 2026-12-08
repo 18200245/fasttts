@@ -1,0 +1,80 @@
+project: ViFastTts
+seed: 42
+language: vi-en
+sample_rate: 24000
+
+# Cấu hình huấn luyện song ngữ Anh–Việt (arch=ipa_phoneme) dùng sea-g2p.
+# Kích thước thân Conformer (hidden=192, enc=4, dec=2, ffn=768, postnet=true)
+# khớp 1-1 với small_codelung / N0 Ngọc Huyền để hỗ trợ --warm-start-vi trên dữ liệu nhỏ (~4h).
+input:
+  unit: ipa_phoneme
+  features: [phoneme, prosody, boundary]
+  frontend: sea-g2p
+  dialect_conditioning: false
+  speaker_conditioning: false
+  style_conditioning: false
+
+mel:
+  n_fft: 1024
+  win_length: 1024
+  hop_length: 256
+  n_mels: 100
+  f_min: 0
+  f_max: 12000
+  # Khớp hợp đồng charactr/vocos-mel-24khz (dùng thẳng Vocos pretrained, không cần train vocoder riêng).
+  norm: none
+  log_magnitude: true
+  log_floor: 1e-7
+  log_floor_mode: clamp
+
+f0:
+  method: pyworld
+  f_min: 70
+  f_max: 400
+  interpolate: true
+
+model:
+  arch: ipa_phoneme
+  component_dim: 64
+  hidden_size: 192
+  encoder_layers: 4
+  decoder_layers: 2
+  attention_heads: 4
+  ffn_size: 768
+  conv_kernel_size: 15
+  dropout: 0.1
+  duration_layers: 3
+  variance_layers: 3
+  use_phonation: false
+  use_postnet: true
+
+training:
+  batch_size: 16
+  learning_rate: 0.0002
+  weight_decay: 0.0001
+  max_steps: 25000
+  warmup_steps: 2000
+  lr_schedule: cosine
+  min_lr_ratio: 0.05
+  lr_decay_steps: 25000
+  early_stop_patience: 0
+  grad_clip: 1.0
+  log_every: 50
+  validate_every: 500
+  validate_batches: 30
+  save_every: 1000
+  num_workers: 2
+  mixed_precision: true
+  device: auto
+  cache_features: true
+
+phonation:
+  enabled: false
+
+loss_weights:
+  mel: 1.0
+  mel_pre: 0.2
+  duration: 1.0
+  f0: 1.0
+  vuv: 0.5
+  energy: 1.0
