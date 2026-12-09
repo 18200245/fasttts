@@ -5,10 +5,12 @@ Luồng chi tiết: `docs/MODEL_FLOW.md` §4–§5; cảnh báo alignment: `docs
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import hashlib
 import json
 import math
+import os
 import random
 import time
 from pathlib import Path
@@ -47,17 +49,27 @@ def _build_loaders(
     cache_dir: str | None = None,
     *,
     is_ipa: bool = False,
+    world_size: int = 1,
+    rank: int = 0,
+    pin_memory: bool = False,
 ):
-    """Dựng DataLoader train/val; tính trước cache (nếu bật) để tránh tranh chấp worker."""
+    """Dựng DataLoader train/val (hỗ trợ DDP + pin_memory); chỉ rank 0 tính trước cache."""
     from torch.utils.data import DataLoader
+    from torch.utils.data.distributed import DistributedSampler
 
     from vifasttts.data.cache import precompute_features
     from vifasttts.data.dataset import TtsDataset, collate_batch
 
     if cache_dir is not None:
-        # Tính trước ở tiến trình chính để tránh tranh chấp ghi cache giữa workers.
-        precompute_features(train_manifest, config, cache_dir)
-        precompute_features(val_manifest, config, cache_dir)
+        if rank == 0:
+            # Tính trước ở rank 0 để tránh tranh chấp ghi cache giữa các tiến trình/worker.
+            precompute_features(train_manifest, config, cache_dir)
+            precompute_features(val_manifest, config, cache_dir)
+        if world_size > 1:
+            import torch.distributed as dist
+
+            if dist.is_initialized():
+                dist.barrier()
     if is_ipa:
         from vifasttts.data.dataset_ipa import IpaDataset, collate_ipa_batch
 
@@ -74,11 +86,31 @@ def _build_loaders(
         raise ValueError("val manifest rỗng")
     batch_size = int(training.get("batch_size", 16))
     num_workers = int(training.get("num_workers", 0))
-    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True,
-                              collate_fn=collate_fn, num_workers=num_workers)
-    val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False,
-                            collate_fn=collate_fn, num_workers=num_workers)
-    return train_loader, val_loader
+    train_sampler = (
+        DistributedSampler(train_dataset, num_replicas=world_size, rank=rank, shuffle=True)
+        if world_size > 1
+        else None
+    )
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=batch_size,
+        shuffle=(train_sampler is None),
+        sampler=train_sampler,
+        collate_fn=collate_fn,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+        persistent_workers=(num_workers > 0),
+    )
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        collate_fn=collate_fn,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+        persistent_workers=(num_workers > 0),
+    )
+    return train_loader, val_loader, train_sampler
 
 
 def _to_device(batch: dict[str, Any], device):
@@ -373,179 +405,254 @@ def train_reference(
     from vifasttts.models.vifasttts import ViFastTtsModel
 
     training: dict[str, Any] = dict(config.get("training", {}))
-    set_seed(int(config.get("seed", 42)))
-    out = Path(output)
-    out.mkdir(parents=True, exist_ok=True)
-    for path in (train_manifest, val_manifest):
-        if not Path(path).exists():
-            raise FileNotFoundError(path)
-    (out / "resolved_config.json").write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    use_ddp = world_size > 1 and torch.cuda.is_available()
+    is_main = (not use_ddp) or (rank == 0)
 
-    is_ipa = str(config.get("model", {}).get("arch", ARCH_V1)).strip() == ARCH_IPA
-    if is_ipa:
-        from vifasttts.frontend.sea_g2p_frontend import IPA_VOCAB_HASH, IPA_VOCAB_VERSION, IpaVocabs
+    dist_mod = None
+    if use_ddp:
+        import torch.distributed as dist
 
-        model = ViFastTtsIpaModel(config, IpaVocabs.default().sizes())
-        arch_name = ARCH_IPA
-        vocab_version = IPA_VOCAB_VERSION
-        vocab_hash_value = IPA_VOCAB_HASH
+        dist_mod = dist
+        torch.cuda.set_device(local_rank)
+        if not dist.is_initialized():
+            dist.init_process_group(backend="nccl")
+        device = torch.device(f"cuda:{local_rank}")
     else:
-        vocabs = ComponentVocabs.default()
-        sizes = [len(vocabs.onset), len(vocabs.medial), len(vocabs.nucleus), len(vocabs.coda), len(vocabs.tone), len(vocabs.boundary), len(vocabs.punctuation)]
-        model = ViFastTtsModel(config, sizes)
-        arch_name = ARCH_V1
-        vocab_version = VOCAB_VERSION
-        vocab_hash_value = VOCAB_HASH
+        from vifasttts.device import resolve_device
 
-    from vifasttts.device import resolve_device
+        device = torch.device(resolve_device(training.get("device", "auto")))
 
-    device = torch.device(resolve_device(training.get("device", "auto")))
-    model.to(device)
-    model.train()
+    try:
+        set_seed(int(config.get("seed", 42)) + rank)
+        out = Path(output)
+        if is_main:
+            out.mkdir(parents=True, exist_ok=True)
+        for path in (train_manifest, val_manifest):
+            if not Path(path).exists():
+                raise FileNotFoundError(path)
+        if is_main:
+            (out / "resolved_config.json").write_text(
+                json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
 
-    train_loader, val_loader = _build_loaders(
-        config, train_manifest, val_manifest, training,
-        cache_dir=_resolve_cache_dir(training, out), is_ipa=is_ipa,
-    )
-    optimizer = AdamW(model.parameters(), lr=float(training.get("learning_rate", 2e-4)),
-                      weight_decay=float(training.get("weight_decay", 1e-4)))
-    start_step = 0
-    resume_state: dict[str, Any] | None = None
-    if resume:
-        # Tiếp tục từ checkpoint (model + optimizer + bước) — job dài không mất tiến độ.
-        resume_state = torch.load(resume, map_location=device, weights_only=False)
-        model.load_state_dict(resume_state["model"])
-        if "optimizer" in resume_state:
-            optimizer.load_state_dict(resume_state["optimizer"])
-        start_step = int(resume_state.get("step", 0))
-        print(f"Tiếp tục từ {resume} (bước {start_step})")
-    elif warm_start_vi and is_ipa:
-        ckpt_vi = torch.load(warm_start_vi, map_location=device, weights_only=False)
-        report = warm_start_ipa_from_vi(model, ckpt_vi)
-        print(
-            f"Warm-start IPA từ {warm_start_vi}: nạp {len(report['loaded'])} tensor, "
-            f"bỏ qua {len(report['skipped'])}"
+        is_ipa = str(config.get("model", {}).get("arch", ARCH_V1)).strip() == ARCH_IPA
+        if is_ipa:
+            from vifasttts.frontend.sea_g2p_frontend import (
+                IPA_VOCAB_HASH,
+                IPA_VOCAB_VERSION,
+                IpaVocabs,
+            )
+
+            raw_model: Any = ViFastTtsIpaModel(config, IpaVocabs.default().sizes())
+            arch_name = ARCH_IPA
+            vocab_version = IPA_VOCAB_VERSION
+            vocab_hash_value = IPA_VOCAB_HASH
+        else:
+            vocabs = ComponentVocabs.default()
+            sizes = [
+                len(vocabs.onset), len(vocabs.medial), len(vocabs.nucleus),
+                len(vocabs.coda), len(vocabs.tone), len(vocabs.boundary), len(vocabs.punctuation),
+            ]
+            raw_model = ViFastTtsModel(config, sizes)
+            arch_name = ARCH_V1
+            vocab_version = VOCAB_VERSION
+            vocab_hash_value = VOCAB_HASH
+
+        raw_model.to(device)
+        raw_model.train()
+
+        train_loader, val_loader, train_sampler = _build_loaders(
+            config, train_manifest, val_manifest, training,
+            cache_dir=_resolve_cache_dir(training, out), is_ipa=is_ipa,
+            world_size=world_size if use_ddp else 1,
+            rank=rank if use_ddp else 0,
+            pin_memory=(device.type == "cuda"),
         )
-    steps = max_steps if max_steps is not None else int(training.get("max_steps", 100_000))
-    warmup = max(1, int(training.get("warmup_steps", 1000)))
-    grad_clip = float(training.get("grad_clip", 1.0))
-    log_every = int(training.get("log_every", 50))
-    validate_every = int(training.get("validate_every", 2000))
-    save_every = int(training.get("save_every", 5000))
-    base_lr = float(training.get("learning_rate", 2e-4))
-    lr_schedule = str(training.get("lr_schedule", "constant")).lower()
-    lr_min_ratio = float(training.get("min_lr_ratio", 0.05))
-    # Mốc cuối TOÀN CỤC cho cosine (chạy theo khối thì `steps` chỉ là mốc cuối khối).
-    lr_decay_steps = int(training.get("lr_decay_steps", 0)) or None
-    # Đo trên Mac mini M6: fp16 autocast trên MPS không nhanh hơn (0,52 vs 0,48 s/bước)
-    # → chỉ bật AMP cho CUDA; MPS giữ fp32.
-    use_amp = bool(training.get("mixed_precision", False)) and device.type == "cuda"
-    weights = config.get("loss_weights", {})
-
-    early_stop_patience = int(training.get("early_stop_patience", 0))
-    sample_every_epoch = bool(training.get("sample_every_epoch", False))
-    sample_text = str(training.get("sample_text", "")).strip()
-    sample_vocoder = _load_sample_vocoder(config, training) if (sample_every_epoch and sample_text) else None
-
-    history_path = out / "history.csv"
-    # Resume: ghi tiếp vào history cũ (không xoá lịch sử val của các khối trước).
-    append_history = bool(resume) and history_path.exists() and history_path.stat().st_size > 0
-    best_val = float("inf")
-    no_improve = 0
-    epoch = 0
-    if resume:
-        if resume_state is not None:
-            best_val = float(resume_state.get("best_val", float("inf")))
-            epoch = int(resume_state.get("epoch", 0))
-        hist_best, no_improve = _resume_history_state(history_path)
-        best_val = min(best_val, hist_best)
-    step = start_step
-    started = time.perf_counter()
-    early_stopped = False
-    with history_path.open("a" if append_history else "w", encoding="utf-8", newline="") as history:
-        writer = csv.writer(history)
-        if not append_history:
-            writer.writerow(["step", "train_total", "train_mel", "val_total"])
-        while step < steps:
-            epoch += 1
-            for batch in train_loader:
-                step += 1
-                lr = _learning_rate(step, warmup, steps, base_lr, lr_schedule, lr_min_ratio,
-                                    decay_steps=lr_decay_steps)
-                for group in optimizer.param_groups:
-                    group["lr"] = lr
-                batch = _to_device(batch, device)
-                optimizer.zero_grad(set_to_none=True)
-                with torch.autocast(device_type=device.type, enabled=use_amp):
-                    # Teacher forcing cho phép mở rộng: dùng span thật (duration + gap) để
-                    # decoder sinh mel đúng độ dài; duration predictor được học trên
-                    # phần hữu thanh (batch["durations"]) qua log_duration loss (chuẩn FastSpeech2).
-                    outputs = model(batch["features"], durations=batch["spans"], input_lengths=batch["syllable_lengths"])
-                loss, parts = acoustic_losses(outputs, batch, weights)
-                loss.backward()
-                if grad_clip:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
-                optimizer.step()
-
-                if step % log_every == 0:
-                    speed = (time.perf_counter() - started) / max(1, step - start_step)
-                    mps_mem = (f" mps={torch.mps.driver_allocated_memory() / 2**30:.1f}G"
-                               if device.type == "mps" else "")
-                    print(f"step {step}: loss={loss.detach().item():.4f} mel={parts['mel'].detach().item():.4f} "
-                          f"lr={lr:.2e} ({speed:.3f}s/bước){mps_mem}")
-                if device.type == "mps" and step % 500 == 0:
-                    # MPS giữ cache block theo shape; batch dài ngắn khác nhau làm cache phình
-                    # tới hàng chục GB (đo thật: 40GB → chậm/OOM). E2: giãn còn mỗi ~500 bước
-                    # (đủ thưa để tái dùng buffer) + sau mỗi lần validation.
-                    torch.mps.empty_cache()
-                if step % validate_every == 0:
-                    val_loss = _run_validation(model, val_loader, config, device,
-                                               max_batches=int(training.get("validate_batches", 0)))
-                    if device.type == "mps":
-                        torch.mps.empty_cache()
-                    print(f"step {step}: val={val_loss:.4f}")
-                    writer.writerow([step, float(loss), float(parts["mel"]), val_loss])
-                    history.flush()
-                    state = {"model": model.state_dict(), "optimizer": optimizer.state_dict(),
-                             "config": config, "step": step, "epoch": epoch, "best_val": best_val, "arch": arch_name,
-                             "mel_hash": _mel_hash(config), "vocab_version": vocab_version,
-                             "vocab_hash": vocab_hash_value}
-                    torch.save(state, out / "last.pt")
-                    if val_loss < best_val:
-                        best_val = val_loss
-                        no_improve = 0
-                        torch.save(state, out / "best.pt")
-                    else:
-                        no_improve += 1
-                    if early_stop_patience and no_improve >= early_stop_patience:
-                        (out / "early_stop.json").write_text(json.dumps({
-                            "step": step, "best_val": best_val,
-                            "no_improve": no_improve, "patience": early_stop_patience,
-                        }, ensure_ascii=False), encoding="utf-8")
-                        print(f"Dừng sớm: val không cải thiện {no_improve} mốc liên tiếp "
-                              f"(patience={early_stop_patience}), best_val={best_val:.4f}")
-                        early_stopped = True
-                        break
-                elif step % save_every == 0:
-                    torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict(),
-                                "config": config, "step": step, "epoch": epoch, "best_val": best_val, "arch": arch_name,
-                                "mel_hash": _mel_hash(config), "vocab_version": vocab_version,
-                                "vocab_hash": vocab_hash_value},
-                               out / "last.pt")
-                if early_stopped or step >= steps:
-                    break
-            if sample_every_epoch and sample_text:
-                _save_epoch_sample(
-                    model, config, device, out, epoch, step,
-                    sample_text=sample_text, is_ipa=is_ipa, vocoder=sample_vocoder,
+        start_step = 0
+        resume_state: dict[str, Any] | None = None
+        if resume:
+            resume_state = torch.load(resume, map_location=device, weights_only=False)
+            raw_model.load_state_dict(resume_state["model"])
+            start_step = int(resume_state.get("step", 0))
+            if is_main:
+                print(f"Tiếp tục từ {resume} (bước {start_step})")
+        elif warm_start_vi and is_ipa:
+            ckpt_vi = torch.load(warm_start_vi, map_location=device, weights_only=False)
+            report = warm_start_ipa_from_vi(raw_model, ckpt_vi)
+            if is_main:
+                print(
+                    f"Warm-start IPA từ {warm_start_vi}: nạp {len(report['loaded'])} tensor, "
+                    f"bỏ qua {len(report['skipped'])}"
                 )
-            if early_stopped:
-                break
-    torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict(),
-                "config": config, "step": step, "epoch": epoch, "best_val": best_val, "arch": arch_name,
-                "mel_hash": _mel_hash(config), "vocab_version": vocab_version,
-                "vocab_hash": vocab_hash_value}, out / "last.pt")
-    print(f"Đã huấn luyện {step} bước, checkpoint tại {out}/last.pt")
+
+        if use_ddp:
+            from torch.nn.parallel import DistributedDataParallel
+
+            model: Any = DistributedDataParallel(
+                raw_model, device_ids=[local_rank], output_device=local_rank
+            )
+            if is_main:
+                print(f"DDP đang chạy trên {world_size} GPU (batch/GPU={training.get('batch_size', 16)})")
+        else:
+            model = raw_model
+
+        optimizer = AdamW(
+            model.parameters(),
+            lr=float(training.get("learning_rate", 2e-4)),
+            weight_decay=float(training.get("weight_decay", 1e-4)),
+        )
+        if resume and resume_state is not None and "optimizer" in resume_state:
+            optimizer.load_state_dict(resume_state["optimizer"])
+
+        steps = max_steps if max_steps is not None else int(training.get("max_steps", 100_000))
+        warmup = max(1, int(training.get("warmup_steps", 1000)))
+        grad_clip = float(training.get("grad_clip", 1.0))
+        log_every = int(training.get("log_every", 50))
+        validate_every = int(training.get("validate_every", 2000))
+        save_every = int(training.get("save_every", 5000))
+        base_lr = float(training.get("learning_rate", 2e-4))
+        lr_schedule = str(training.get("lr_schedule", "constant")).lower()
+        lr_min_ratio = float(training.get("min_lr_ratio", 0.05))
+        lr_decay_steps = int(training.get("lr_decay_steps", 0)) or None
+        use_amp = bool(training.get("mixed_precision", False)) and device.type == "cuda"
+        weights = config.get("loss_weights", {})
+
+        early_stop_patience = int(training.get("early_stop_patience", 0))
+        sample_every_epoch = bool(training.get("sample_every_epoch", False))
+        sample_text = str(training.get("sample_text", "")).strip()
+        sample_vocoder = (
+            _load_sample_vocoder(config, training)
+            if (is_main and sample_every_epoch and sample_text)
+            else None
+        )
+
+        history_path = out / "history.csv"
+        append_history = bool(resume) and history_path.exists() and history_path.stat().st_size > 0
+        best_val = float("inf")
+        no_improve = 0
+        epoch = 0
+        if resume:
+            if resume_state is not None:
+                best_val = float(resume_state.get("best_val", float("inf")))
+                epoch = int(resume_state.get("epoch", 0))
+            if is_main:
+                hist_best, no_improve = _resume_history_state(history_path)
+                best_val = min(best_val, hist_best)
+        step = start_step
+        started = time.perf_counter()
+        early_stopped = False
+        history_ctx = (
+            history_path.open("a" if append_history else "w", encoding="utf-8", newline="")
+            if is_main
+            else contextlib.nullcontext(None)
+        )
+        with history_ctx as history:
+            writer = csv.writer(history) if history is not None else None
+            if writer is not None and not append_history:
+                writer.writerow(["step", "train_total", "train_mel", "val_total"])
+            while step < steps:
+                epoch += 1
+                if train_sampler is not None:
+                    train_sampler.set_epoch(epoch)
+                for batch in train_loader:
+                    step += 1
+                    lr = _learning_rate(step, warmup, steps, base_lr, lr_schedule, lr_min_ratio,
+                                        decay_steps=lr_decay_steps)
+                    for group in optimizer.param_groups:
+                        group["lr"] = lr
+                    batch = _to_device(batch, device)
+                    optimizer.zero_grad(set_to_none=True)
+                    with torch.autocast(device_type=device.type, enabled=use_amp):
+                        outputs = model(
+                            batch["features"],
+                            durations=batch["spans"],
+                            input_lengths=batch["syllable_lengths"],
+                        )
+                    loss, parts = acoustic_losses(outputs, batch, weights)
+                    loss.backward()
+                    if grad_clip:
+                        torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+                    optimizer.step()
+
+                    if is_main and step % log_every == 0:
+                        speed = (time.perf_counter() - started) / max(1, step - start_step)
+                        mps_mem = (f" mps={torch.mps.driver_allocated_memory() / 2**30:.1f}G"
+                                   if device.type == "mps" else "")
+                        print(f"step {step}: loss={loss.detach().item():.4f} mel={parts['mel'].detach().item():.4f} "
+                              f"lr={lr:.2e} ({speed:.3f}s/bước){mps_mem}")
+                    if device.type == "mps" and step % 500 == 0:
+                        torch.mps.empty_cache()
+                    if step % validate_every == 0:
+                        if is_main:
+                            val_loss = _run_validation(
+                                raw_model, val_loader, config, device,
+                                max_batches=int(training.get("validate_batches", 0)),
+                            )
+                            if device.type == "mps":
+                                torch.mps.empty_cache()
+                            print(f"step {step}: val={val_loss:.4f}")
+                            if writer is not None and history is not None:
+                                writer.writerow([step, float(loss), float(parts["mel"]), val_loss])
+                                history.flush()
+                            state = {
+                                "model": raw_model.state_dict(), "optimizer": optimizer.state_dict(),
+                                "config": config, "step": step, "epoch": epoch, "best_val": best_val,
+                                "arch": arch_name, "mel_hash": _mel_hash(config),
+                                "vocab_version": vocab_version, "vocab_hash": vocab_hash_value,
+                            }
+                            torch.save(state, out / "last.pt")
+                            if val_loss < best_val:
+                                best_val = val_loss
+                                no_improve = 0
+                                torch.save(state, out / "best.pt")
+                            else:
+                                no_improve += 1
+                            if early_stop_patience and no_improve >= early_stop_patience:
+                                (out / "early_stop.json").write_text(json.dumps({
+                                    "step": step, "best_val": best_val,
+                                    "no_improve": no_improve, "patience": early_stop_patience,
+                                }, ensure_ascii=False), encoding="utf-8")
+                                print(f"Dừng sớm: val không cải thiện {no_improve} mốc liên tiếp "
+                                      f"(patience={early_stop_patience}), best_val={best_val:.4f}")
+                                early_stopped = True
+                        if use_ddp and dist_mod is not None:
+                            flag = torch.tensor(int(early_stopped), device=device)
+                            dist_mod.broadcast(flag, src=0)
+                            early_stopped = bool(flag.item())
+                        if early_stopped:
+                            break
+                    elif is_main and step % save_every == 0:
+                        torch.save({
+                            "model": raw_model.state_dict(), "optimizer": optimizer.state_dict(),
+                            "config": config, "step": step, "epoch": epoch, "best_val": best_val,
+                            "arch": arch_name, "mel_hash": _mel_hash(config),
+                            "vocab_version": vocab_version, "vocab_hash": vocab_hash_value,
+                        }, out / "last.pt")
+                    if early_stopped or step >= steps:
+                        break
+                if is_main and sample_every_epoch and sample_text:
+                    _save_epoch_sample(
+                        raw_model, config, device, out, epoch, step,
+                        sample_text=sample_text, is_ipa=is_ipa, vocoder=sample_vocoder,
+                    )
+                if use_ddp and dist_mod is not None:
+                    dist_mod.barrier()
+                if early_stopped:
+                    break
+        if is_main:
+            torch.save({
+                "model": raw_model.state_dict(), "optimizer": optimizer.state_dict(),
+                "config": config, "step": step, "epoch": epoch, "best_val": best_val,
+                "arch": arch_name, "mel_hash": _mel_hash(config),
+                "vocab_version": vocab_version, "vocab_hash": vocab_hash_value,
+            }, out / "last.pt")
+            print(f"Đã huấn luyện {step} bước, checkpoint tại {out}/last.pt")
+    finally:
+        if use_ddp and dist_mod is not None and dist_mod.is_initialized():
+            dist_mod.destroy_process_group()
 
 
 def train_vocoder_reference(
